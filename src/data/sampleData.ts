@@ -12,15 +12,15 @@ export const DEFAULT_DAYS = [
 
 /** Exact 55-minute university periods from the official Fall 2026 Semester VI BS SE-A timetable */
 export const DEFAULT_TIME_SLOTS = [
-  { id: 'slot-0830', label: '08:30–09:25', startTime: '08:30', endTime: '09:25' },
-  { id: 'slot-0930', label: '09:30–10:25', startTime: '09:30', endTime: '10:25' },
-  { id: 'slot-1030', label: '10:30–11:25', startTime: '10:30', endTime: '11:25' },
-  { id: 'slot-1130', label: '11:30–12:25', startTime: '11:30', endTime: '12:25' },
-  { id: 'slot-1230', label: '12:30–13:25', startTime: '12:30', endTime: '13:25' },
-  { id: 'slot-1330', label: '13:30–14:25', startTime: '13:30', endTime: '14:25' },
-  { id: 'slot-1430', label: '14:30–15:25', startTime: '14:30', endTime: '15:25' },
-  { id: 'slot-1530', label: '15:30–16:25', startTime: '15:30', endTime: '16:25' },
-  { id: 'slot-1630', label: '16:30–17:25', startTime: '16:30', endTime: '17:25' },
+  { id: 'slot-0830', label: '08:30 – 09:25', startTime: '08:30', endTime: '09:25' },
+  { id: 'slot-0930', label: '09:30 – 10:25', startTime: '09:30', endTime: '10:25' },
+  { id: 'slot-1030', label: '10:30 – 11:25', startTime: '10:30', endTime: '11:25' },
+  { id: 'slot-1130', label: '11:30 – 12:25', startTime: '11:30', endTime: '12:25' },
+  { id: 'slot-1230', label: '12:30 – 01:25', startTime: '12:30', endTime: '13:25' },
+  { id: 'slot-1330', label: '01:30 – 02:25', startTime: '13:30', endTime: '14:25' },
+  { id: 'slot-1430', label: '02:30 – 03:25', startTime: '14:30', endTime: '15:25' },
+  { id: 'slot-1530', label: '03:30 – 04:25', startTime: '15:30', endTime: '16:25' },
+  { id: 'slot-1630', label: '04:30 – 05:25', startTime: '16:30', endTime: '17:25' },
 ];
 
 export function buildAllAvailability(days: string[], slotIds: string[]): string[] {

@@ -9,6 +9,7 @@ import {
   MapPin,
   Plus,
   RotateCcw,
+  Sheet,
   Table2,
   Trash2,
 } from 'lucide-react';
@@ -17,13 +18,20 @@ import {
   ScheduleSnapshot,
   TimetableDataset,
   TimetableEntry,
+  TimeSlot,
   ValidationResult,
 } from '../types/timetable';
-import { parseTimeToMinutes, sortTimeSlots, validateProposedEntry } from '../core/validator';
+import {
+  formatRange12,
+  formatTime12,
+  parseTimeToMinutes,
+  sortTimeSlots,
+  validateProposedEntry,
+} from '../core/validator';
 import { getCourseColorTheme } from '../core/courseColors';
 
 type FilterMode = 'all' | 'section' | 'instructor' | 'room';
-type ViewLayout = 'grid' | 'matrix';
+type ViewLayout = 'grid' | 'official' | 'matrix';
 
 interface TimetableGridViewProps {
   dataset: TimetableDataset;
@@ -42,19 +50,20 @@ interface TimetableGridViewProps {
   onDeleteSnapshot: (snapId: string) => void;
   onLoadConflictDemo: () => void;
   onClearSchedule: () => void;
+  onResetOriginal: () => void;
   onOpenAI: () => void;
   noticeBanner: { type: 'success' | 'error' | 'warning'; text: string } | null;
   onDismissNotice: () => void;
 }
 
-/** Merges consecutive time intervals on the same day into clean readable ranges (e.g., 08:30–11:25). */
+/** Merges consecutive time intervals on the same day into clean 12-hour readable ranges (e.g., 02:30 – 05:25). */
 function formatMergedRanges(
   entries: TimetableEntry[],
-  slotMap: Map<string, { startTime: string; endTime: string; label: string }>
+  slotMap: Map<string, TimeSlot>
 ): Array<{ range: string; hours: number }> {
   const sorted = [...entries]
     .map((e) => slotMap.get(e.slotId))
-    .filter((s): s is { startTime: string; endTime: string; label: string } => Boolean(s))
+    .filter((s): s is TimeSlot => Boolean(s))
     .sort((a, b) => parseTimeToMinutes(a.startTime) - parseTimeToMinutes(b.startTime));
 
   if (sorted.length === 0) return [];
@@ -75,9 +84,31 @@ function formatMergedRanges(
   }
 
   return groups.map((g) => ({
-    range: `${g.start}–${g.end}`,
+    range: formatRange12(g.start, g.end, ' – '),
     hours: g.count,
   }));
+}
+
+/** True when two adjacent slot entries belong to the exact same conflict-free class block. */
+function canMergeEntries(
+  a: TimetableEntry,
+  b: TimetableEntry,
+  slotA: TimeSlot | undefined,
+  slotB: TimeSlot | undefined,
+  conflictIdSet: Set<string>
+): boolean {
+  if (conflictIdSet.has(a.id) || conflictIdSet.has(b.id)) return false;
+  if (
+    a.courseId !== b.courseId ||
+    a.classroomId !== b.classroomId ||
+    a.instructorId !== b.instructorId ||
+    a.sectionId !== b.sectionId
+  ) {
+    return false;
+  }
+  if (!slotA || !slotB) return false;
+  const gap = parseTimeToMinutes(slotB.startTime) - parseTimeToMinutes(slotA.endTime);
+  return gap >= 0 && gap <= 10;
 }
 
 export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
@@ -97,11 +128,12 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
   onDeleteSnapshot,
   onLoadConflictDemo,
   onClearSchedule,
+  onResetOriginal,
   onOpenAI,
   noticeBanner,
   onDismissNotice,
 }) => {
-  const [viewLayout, setViewLayout] = useState<ViewLayout>('grid');
+  const [viewLayout, setViewLayout] = useState<ViewLayout>('official');
   const [activeDaysOnly, setActiveDaysOnly] = useState<boolean>(true);
   const [highlightedCourseId, setHighlightedCourseId] = useState<string | null>(null);
   const [draggingEntryId, setDraggingEntryId] = useState<string | null>(null);
@@ -131,7 +163,6 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
 
   const visibleDays = activeDaysOnly ? activeDayNames : dataset.days;
 
-  // Hide completely empty time rows only when looking at Active Days (keeps grid super compact & gorgeous)
   const visibleSlots = useMemo(() => {
     if (!activeDaysOnly || filteredEntries.length === 0) return sortedSlots;
     const usedSlotIds = new Set(filteredEntries.map((e) => e.slotId));
@@ -147,7 +178,6 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
     return sortedSlots.slice(firstIdx, lastIdx + 1);
   }, [sortedSlots, activeDaysOnly, filteredEntries]);
 
-  // Day-level hour totals for crisp column headers
   const dayTotals = useMemo(() => {
     const counts = new Map<string, number>();
     for (const d of dataset.days) counts.set(d, 0);
@@ -157,7 +187,58 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
     return counts;
   }, [dataset.days, filteredEntries]);
 
-  // Course-by-Room grouped rows for the modernized Course Matrix view (mirrors user's screenshot!)
+  const getCellEntries = (day: string, slotId: string) =>
+    filteredEntries.filter((e) => e.day === day && e.slotId === slotId);
+
+  /**
+   * Precomputes merged span descriptors for consecutive single-entry identical classes along `visibleSlots`
+   * so both Weekly Grid (rowSpan) and Official Sheet (colSpan) render clean continuous blocks like 02:30 – 05:25.
+   */
+  const daySpanMaps = useMemo(() => {
+    const result = new Map<string, Map<number, { span: number; endSlot: TimeSlot; skip: boolean }>>();
+
+    for (const day of visibleDays) {
+      const map = new Map<number, { span: number; endSlot: TimeSlot; skip: boolean }>();
+      let i = 0;
+      while (i < visibleSlots.length) {
+        const currentList = filteredEntries.filter((e) => e.day === day && e.slotId === visibleSlots[i].id);
+        if (currentList.length === 1) {
+          let span = 1;
+          let lastIdx = i;
+          while (i + span < visibleSlots.length) {
+            const nextList = filteredEntries.filter(
+              (e) => e.day === day && e.slotId === visibleSlots[i + span].id
+            );
+            if (
+              nextList.length === 1 &&
+              canMergeEntries(
+                currentList[0],
+                nextList[0],
+                visibleSlots[lastIdx],
+                visibleSlots[i + span],
+                conflictIdSet
+              )
+            ) {
+              map.set(i + span, { span: 0, endSlot: visibleSlots[i + span], skip: true });
+              lastIdx = i + span;
+              span += 1;
+            } else {
+              break;
+            }
+          }
+          map.set(i, { span, endSlot: visibleSlots[lastIdx], skip: false });
+          i += span;
+        } else {
+          map.set(i, { span: 1, endSlot: visibleSlots[i], skip: false });
+          i += 1;
+        }
+      }
+      result.set(day, map);
+    }
+
+    return result;
+  }, [visibleDays, visibleSlots, filteredEntries, conflictIdSet]);
+
   const matrixRows = useMemo(() => {
     const map = new Map<
       string,
@@ -191,9 +272,6 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
     });
   }, [filteredEntries, courseMap, roomMap]);
 
-  const getCellEntries = (day: string, slotId: string) =>
-    filteredEntries.filter((e) => e.day === day && e.slotId === slotId);
-
   const getDragPreviewStatus = (day: string, slotId: string): 'valid' | 'invalid' | null => {
     if (!draggingEntryId || !hoverCell || hoverCell.day !== day || hoverCell.slotId !== slotId) {
       return null;
@@ -212,11 +290,9 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
     return [];
   }, [filterMode, dataset]);
 
-  const activeSectionName = dataset.sections[0]?.name ?? 'All Sections';
-
   return (
     <div className="space-y-6">
-      {/* Feedback banner for drag/drop rejections, generation results, etc. */}
+      {/* Feedback banner */}
       {noticeBanner && (
         <div
           role="status"
@@ -250,14 +326,15 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
           <div className="space-y-2">
             <div className="text-xs font-medium text-sky-200/90 tracking-wide">
-              {dataset.university} · {dataset.term} · {activeSectionName}
+              {dataset.university} · {dataset.term} · Semester VI — BS SE (4YR) A
             </div>
             <h2 className="text-2xl sm:text-3xl font-bold font-display tracking-tight text-white text-balance">
-              Your Weekly Academic Schedule
+              Time Table: {dataset.term}
             </h2>
-            <p className="text-sm text-slate-200/85 max-w-xl">
-              {dataset.courses.length} enrolled courses scheduled across{' '}
-              <span className="font-medium text-white">{activeDayNames.join(', ')}</span> — click any class to edit or drag blocks to reschedule with instant conflict checking.
+            <p className="text-sm text-slate-200/85 max-w-2xl">
+              Exact timings from your official schedule ({activeDayNames.join(', ')}) — periods run{' '}
+              <span className="font-mono text-white">08:30 – 05:25</span> including the{' '}
+              <span className="font-mono text-white">02:30 – 05:25</span> SCD practical lab in CS LAB.
             </p>
           </div>
 
@@ -340,8 +417,19 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
       {/* Interactive Toolbar */}
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">
-          {/* Layout Switcher: Weekly Grid vs Course Matrix */}
+          {/* Layout Switcher: Official Sheet | Weekly Grid | Course Matrix */}
           <div className="inline-flex items-center p-1 bg-white border border-slate-200 rounded-xl shadow-xs">
+            <button
+              onClick={() => setViewLayout('official')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewLayout === 'official'
+                  ? 'bg-[#0B2239] text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Sheet className="w-3.5 h-3.5" />
+              Official Sheet
+            </button>
             <button
               onClick={() => setViewLayout('grid')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -362,7 +450,7 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
               }`}
             >
               <Table2 className="w-3.5 h-3.5" />
-              Course Matrix
+              Course Summary
             </button>
           </div>
 
@@ -377,7 +465,7 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
               }`}
             >
               <CalendarRange className="w-3.5 h-3.5" />
-              Active Days ({activeDayNames.length})
+              Active ({activeDayNames.length})
             </button>
             <button
               onClick={() => setActiveDaysOnly(false)}
@@ -391,7 +479,7 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
             </button>
           </div>
 
-          {/* Entity Filter Dropdown */}
+          {/* Entity Filter */}
           <div className="flex items-center gap-2">
             <select
               aria-label="Filter scope"
@@ -423,13 +511,15 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
 
         <div className="flex flex-wrap items-center gap-2">
           <button
+            onClick={onResetOriginal}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl border border-sky-200 bg-sky-50 text-[#0B2239] hover:bg-sky-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset Official Timing
+          </button>
+          <button
             onClick={onSaveSnapshot}
             disabled={!validation.valid || dataset.entries.length === 0}
-            title={
-              !validation.valid
-                ? 'Resolve all conflicts before saving an approved schedule'
-                : 'Save current valid schedule as an approved snapshot'
-            }
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
           >
             <BookmarkCheck className="w-3.5 h-3.5" />
@@ -447,61 +537,52 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
             disabled={dataset.entries.length === 0}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl border border-slate-200 bg-white text-slate-600 hover:text-red-700 hover:border-red-200 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
             Clear
           </button>
         </div>
       </div>
 
-      {/* VIEW 1: COLOR-CODED WEEKLY GRID */}
-      {viewLayout === 'grid' && (
+      {/* VIEW 1: OFFICIAL SHEET LAYOUT (Days as Rows, Periods as Columns with colSpan merging) */}
+      {viewLayout === 'official' && (
         <div className="surface-card rounded-2xl overflow-hidden">
           <div className="overflow-x-auto timetable-scroll">
-            <table className={`w-full border-collapse table-fixed ${activeDaysOnly ? 'min-w-[680px]' : 'min-w-[1040px]'}`}>
+            <table className="w-full border-collapse min-w-[1140px] table-fixed">
               <thead>
-                <tr className="bg-slate-50/90 border-b border-slate-200">
-                  <th className="w-[126px] px-4 py-3.5 text-left text-xs font-semibold text-slate-500 border-r border-slate-200">
-                    Period
+                <tr className="bg-[#0B2239] text-white">
+                  <th className="w-[112px] px-3 py-3.5 text-center text-xs font-semibold border-r border-white/15">
+                    <div>Period / Time</div>
+                    <div className="text-[11px] font-normal text-sky-200 mt-0.5">Days</div>
                   </th>
-                  {visibleDays.map((day) => {
-                    const hrs = dayTotals.get(day) ?? 0;
-                    return (
-                      <th
-                        key={day}
-                        className="px-4 py-3.5 text-left border-r border-slate-200 last:border-r-0"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-semibold text-[#0B2239] font-display">
-                            {day}
-                          </span>
-                          <span className="text-[11px] font-mono text-slate-500 tabular-nums font-normal">
-                            {hrs > 0 ? `${hrs}h` : 'Free'}
-                          </span>
-                        </div>
-                      </th>
-                    );
-                  })}
+                  {visibleSlots.map((slot) => (
+                    <th
+                      key={slot.id}
+                      className="px-2 py-3.5 text-center text-[11px] font-mono font-semibold border-r border-white/15 last:border-r-0 tabular-nums leading-tight"
+                    >
+                      <div>{formatTime12(slot.startTime)} –</div>
+                      <div>{formatTime12(slot.endTime)}</div>
+                    </th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
-                {visibleSlots.length === 0 ? (
-                  <tr>
-                    <td colSpan={visibleDays.length + 1} className="px-6 py-14 text-center text-sm text-slate-500">
-                      No time slots configured. Add slots in the Time Slots section to build your timetable.
-                    </td>
-                  </tr>
-                ) : (
-                  visibleSlots.map((slot) => (
-                    <tr key={slot.id} className="border-b border-slate-100 last:border-b-0">
-                      <td className="px-4 py-3.5 align-top bg-slate-50/40 border-r border-slate-200">
-                        <div className="text-xs font-mono font-semibold text-slate-800 tabular-nums whitespace-nowrap">
-                          {slot.startTime}
-                        </div>
-                        <div className="mt-0.5 text-[11px] font-mono text-slate-400 tabular-nums whitespace-nowrap">
-                          to {slot.endTime}
+                {visibleDays.map((day) => {
+                  const spanMap = daySpanMaps.get(day);
+                  const hrs = dayTotals.get(day) ?? 0;
+
+                  return (
+                    <tr key={day} className="border-b border-slate-200 last:border-b-0">
+                      <td className="px-3 py-4 text-center align-middle bg-slate-50 border-r border-slate-200">
+                        <div className="text-sm font-bold text-[#0B2239] font-display">{day}</div>
+                        <div className="text-[11px] font-mono text-slate-500 mt-0.5 tabular-nums">
+                          {hrs > 0 ? `${hrs} hrs` : 'Free'}
                         </div>
                       </td>
-                      {visibleDays.map((day) => {
+
+                      {visibleSlots.map((slot, sIdx) => {
+                        const info = spanMap?.get(sIdx);
+                        if (info?.skip) return null;
+                        const span = info?.span ?? 1;
+                        const endSlot = info?.endSlot ?? slot;
                         const cellEntries = getCellEntries(day, slot.id);
                         const dragPreview = getDragPreviewStatus(day, slot.id);
                         const isDragOver = hoverCell?.day === day && hoverCell?.slotId === slot.id;
@@ -509,6 +590,7 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
                         return (
                           <td
                             key={`${day}-${slot.id}`}
+                            colSpan={span}
                             onDragOver={(e) => {
                               e.preventDefault();
                               if (!isDragOver) setHoverCell({ day, slotId: slot.id });
@@ -525,7 +607,7 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
                                 onDropEntry(entryId, day, slot.id);
                               }
                             }}
-                            className={`p-2 align-top border-r border-slate-100 last:border-r-0 min-h-[86px] h-[94px] transition-colors ${
+                            className={`p-2 align-top border-r border-slate-200 last:border-r-0 min-h-[160px] h-[176px] transition-colors ${
                               dragPreview === 'valid'
                                 ? 'bg-[#F0FDF4]'
                                 : dragPreview === 'invalid'
@@ -538,12 +620,12 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
                                 const course = courseMap.get(entry.courseId);
                                 const room = roomMap.get(entry.classroomId);
                                 const inst = instructorMap.get(entry.instructorId);
-                                const section = sectionMap.get(entry.sectionId);
                                 const hasConflict = conflictIdSet.has(entry.id);
                                 const isLab = course?.requiresLab ?? false;
                                 const theme = getCourseColorTheme(course);
                                 const dimmed =
                                   highlightedCourseId !== null && highlightedCourseId !== entry.courseId;
+                                const rangeLabel = formatRange12(slot.startTime, endSlot.endTime, ' – ');
 
                                 return (
                                   <button
@@ -560,7 +642,7 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
                                       setHoverCell(null);
                                     }}
                                     onClick={() => onSelectEntry(entry)}
-                                    className={`group text-left w-full p-3 rounded-xl border transition-all duration-150 cursor-pointer hover:-translate-y-0.5 hover:shadow-sm ${
+                                    className={`text-left w-full flex-1 p-3 rounded-xl border flex flex-col justify-between transition-all duration-150 cursor-pointer hover:shadow-sm ${
                                       dimmed ? 'opacity-25 hover:opacity-80' : 'opacity-100'
                                     } ${
                                       hasConflict
@@ -568,79 +650,251 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
                                         : `${theme.cardBg} ${theme.cardBorder} ${theme.cardHover}`
                                     }`}
                                   >
-                                    <div className="flex items-start justify-between gap-2">
-                                      <div className="min-w-0">
-                                        <div className={`text-[11px] font-mono font-semibold tabular-nums ${hasConflict ? 'text-[#B91C1C]' : theme.textMuted}`}>
-                                          {course?.code ?? entry.courseId}
-                                        </div>
-                                        <div className={`text-[13px] font-semibold leading-snug mt-0.5 truncate ${hasConflict ? 'text-[#7F1D1D]' : theme.textStrong}`}>
-                                          {course?.title ?? entry.courseId}
-                                        </div>
+                                    <div>
+                                      <div className="flex items-start justify-between gap-1.5">
+                                        <span className={`text-[11px] font-mono font-semibold tabular-nums ${hasConflict ? 'text-[#B91C1C]' : theme.textMuted}`}>
+                                          {rangeLabel}
+                                          {span > 1 ? ` · ${span}h` : ''}
+                                        </span>
+                                        {hasConflict ? (
+                                          <AlertTriangle className="w-3.5 h-3.5 text-[#B91C1C] shrink-0" />
+                                        ) : isLab ? (
+                                          <FlaskConical className={`w-3.5 h-3.5 shrink-0 ${theme.textMuted}`} />
+                                        ) : null}
                                       </div>
-                                      {hasConflict ? (
-                                        <AlertTriangle className="w-4 h-4 text-[#B91C1C] shrink-0 mt-0.5" />
-                                      ) : isLab ? (
-                                        <FlaskConical className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${theme.textMuted}`} />
-                                      ) : null}
+
+                                      <div className={`mt-1 text-[13px] font-semibold leading-snug ${hasConflict ? 'text-[#7F1D1D]' : theme.textStrong}`}>
+                                        {course?.title ?? entry.courseId}
+                                      </div>
+                                      <div className={`text-[11px] font-mono font-medium mt-0.5 ${hasConflict ? 'text-[#991B1B]' : theme.textMuted}`}>
+                                        ({course?.code ?? entry.courseId})
+                                      </div>
                                     </div>
 
-                                    <div className={`mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] ${hasConflict ? 'text-[#991B1B]' : 'text-slate-600'}`}>
-                                      <span className="inline-flex items-center gap-1 font-medium truncate max-w-full">
-                                        <MapPin className="w-3 h-3 shrink-0 opacity-70" />
-                                        {room?.roomNumber ?? entry.classroomId}
-                                      </span>
-                                      {!activeDaysOnly && section && (
-                                        <span className="font-mono text-[10px] opacity-75">{section.name}</span>
-                                      )}
-                                    </div>
-                                    {activeDaysOnly && (
-                                      <div className="mt-0.5 text-[11px] text-slate-500 truncate">
+                                    <div className="mt-3 pt-2 border-t border-black/5 space-y-0.5 text-[11px]">
+                                      <div className="font-medium text-slate-700 leading-tight">
                                         {inst?.name ?? entry.instructorId}
                                       </div>
-                                    )}
-                                    {hasConflict && (
-                                      <div className="mt-1.5 text-[10px] font-semibold text-[#B91C1C]">
-                                        Conflict — click to fix
+                                      <div className="flex items-center gap-1 font-mono font-semibold text-slate-800">
+                                        <MapPin className="w-3 h-3 shrink-0 opacity-65" />
+                                        <span>{room?.roomNumber ?? entry.classroomId}</span>
                                       </div>
-                                    )}
+                                      {course?.sectionCode && span >= 2 && (
+                                        <div className="text-[10px] font-mono text-slate-500 truncate pt-0.5">
+                                          {course.sectionCode}
+                                        </div>
+                                      )}
+                                      {hasConflict && (
+                                        <div className="text-[10px] font-semibold text-[#B91C1C] pt-0.5">
+                                          Conflict — click to fix
+                                        </div>
+                                      )}
+                                    </div>
                                   </button>
                                 );
                               })}
 
-                              <button
-                                type="button"
-                                onClick={() => onAddAtCell(day, slot.id)}
-                                className={`group flex items-center justify-center gap-1 rounded-xl text-[11px] transition-colors cursor-pointer ${
-                                  cellEntries.length === 0
-                                    ? 'flex-1 text-slate-300 hover:text-[#0B2239] hover:bg-slate-50 border border-dashed border-transparent hover:border-slate-300'
-                                    : 'py-1 text-slate-400 opacity-0 hover:opacity-100 focus:opacity-100 hover:text-[#0B2239] hover:bg-slate-50'
-                                }`}
-                              >
-                                {cellEntries.length === 0 ? (
-                                  <>
-                                    <span className="group-hover:hidden text-[11px] text-slate-300">—</span>
-                                    <span className="hidden group-hover:inline-flex items-center gap-1 font-medium">
-                                      <Plus className="w-3.5 h-3.5" /> Add class
-                                    </span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Plus className="w-3 h-3" /> Add
-                                  </>
-                                )}
-                              </button>
+                              {cellEntries.length === 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => onAddAtCell(day, slot.id)}
+                                  className="group flex-1 flex items-center justify-center rounded-xl text-slate-300 hover:text-[#0B2239] hover:bg-slate-50 border border-dashed border-transparent hover:border-slate-300 transition-colors cursor-pointer"
+                                >
+                                  <span className="hidden group-hover:inline-flex items-center gap-1 text-[11px] font-medium">
+                                    <Plus className="w-3.5 h-3.5" /> Add
+                                  </span>
+                                </button>
+                              )}
                             </div>
                           </td>
                         );
                       })}
                     </tr>
-                  ))
-                )}
+                  );
+                })}
               </tbody>
             </table>
           </div>
           <div className="px-5 py-3 bg-slate-50/70 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-            <span>Click any block to edit room, day, time, or instructor · Drag blocks across days with live conflict validation.</span>
+            <span>Consecutive periods merge automatically into clean blocks (e.g. 08:30 – 11:25, 02:30 – 05:25). Click any class to edit or drag to move.</span>
+            <button
+              onClick={onOpenAI}
+              className="font-semibold text-[#0B2239] hover:underline underline-offset-2 whitespace-nowrap cursor-pointer"
+            >
+              Ask AI Assistant to reschedule →
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* VIEW 2: WEEKLY GRID (Periods as Rows, Days as Columns with rowSpan merging) */}
+      {viewLayout === 'grid' && (
+        <div className="surface-card rounded-2xl overflow-hidden">
+          <div className="overflow-x-auto timetable-scroll">
+            <table className={`w-full border-collapse table-fixed ${activeDaysOnly ? 'min-w-[680px]' : 'min-w-[1040px]'}`}>
+              <thead>
+                <tr className="bg-slate-50/90 border-b border-slate-200">
+                  <th className="w-[146px] px-4 py-3.5 text-left text-xs font-semibold text-slate-500 border-r border-slate-200">
+                    Period / Time
+                  </th>
+                  {visibleDays.map((day) => {
+                    const hrs = dayTotals.get(day) ?? 0;
+                    return (
+                      <th
+                        key={day}
+                        className="px-4 py-3.5 text-left border-r border-slate-200 last:border-r-0"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-[#0B2239] font-display">
+                            {day}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500 tabular-nums font-normal">
+                            {hrs > 0 ? `${hrs} hrs` : 'Free'}
+                          </span>
+                        </div>
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody>
+                {visibleSlots.map((slot, sIdx) => (
+                  <tr key={slot.id} className="border-b border-slate-100 last:border-b-0">
+                    <td className="px-4 py-3.5 align-middle bg-slate-50/40 border-r border-slate-200">
+                      <div className="text-xs font-mono font-semibold text-slate-800 tabular-nums whitespace-nowrap">
+                        {formatRange12(slot.startTime, slot.endTime, ' – ')}
+                      </div>
+                    </td>
+                    {visibleDays.map((day) => {
+                      const info = daySpanMaps.get(day)?.get(sIdx);
+                      if (info?.skip) return null;
+                      const span = info?.span ?? 1;
+                      const endSlot = info?.endSlot ?? slot;
+                      const cellEntries = getCellEntries(day, slot.id);
+                      const dragPreview = getDragPreviewStatus(day, slot.id);
+                      const isDragOver = hoverCell?.day === day && hoverCell?.slotId === slot.id;
+
+                      return (
+                        <td
+                          key={`${day}-${slot.id}`}
+                          rowSpan={span}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            if (!isDragOver) setHoverCell({ day, slotId: slot.id });
+                          }}
+                          onDragLeave={() => {
+                            if (isDragOver) setHoverCell(null);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            const entryId = e.dataTransfer.getData('text/plain') || draggingEntryId;
+                            setHoverCell(null);
+                            setDraggingEntryId(null);
+                            if (entryId) {
+                              onDropEntry(entryId, day, slot.id);
+                            }
+                          }}
+                          className={`p-2 align-top border-r border-slate-100 last:border-r-0 h-[76px] transition-colors ${
+                            dragPreview === 'valid'
+                              ? 'bg-[#F0FDF4]'
+                              : dragPreview === 'invalid'
+                                ? 'bg-[#FEF2F2]'
+                                : 'bg-white'
+                          }`}
+                        >
+                          <div className="flex flex-col gap-1.5 h-full">
+                            {cellEntries.map((entry) => {
+                              const course = courseMap.get(entry.courseId);
+                              const room = roomMap.get(entry.classroomId);
+                              const inst = instructorMap.get(entry.instructorId);
+                              const hasConflict = conflictIdSet.has(entry.id);
+                              const isLab = course?.requiresLab ?? false;
+                              const theme = getCourseColorTheme(course);
+                              const dimmed =
+                                highlightedCourseId !== null && highlightedCourseId !== entry.courseId;
+                              const rangeLabel = formatRange12(slot.startTime, endSlot.endTime, ' – ');
+
+                              return (
+                                <button
+                                  key={entry.id}
+                                  type="button"
+                                  draggable
+                                  onDragStart={(e) => {
+                                    setDraggingEntryId(entry.id);
+                                    e.dataTransfer.setData('text/plain', entry.id);
+                                    e.dataTransfer.effectAllowed = 'move';
+                                  }}
+                                  onDragEnd={() => {
+                                    setDraggingEntryId(null);
+                                    setHoverCell(null);
+                                  }}
+                                  onClick={() => onSelectEntry(entry)}
+                                  className={`text-left w-full flex-1 p-3 rounded-xl border flex flex-col justify-between transition-all duration-150 cursor-pointer hover:shadow-sm ${
+                                    dimmed ? 'opacity-25 hover:opacity-80' : 'opacity-100'
+                                  } ${
+                                    hasConflict
+                                      ? 'bg-[#FEF2F2] border-[#FCA5A5] hover:border-[#DC2626]'
+                                      : `${theme.cardBg} ${theme.cardBorder} ${theme.cardHover}`
+                                  }`}
+                                >
+                                  <div>
+                                    <div className="flex items-start justify-between gap-2">
+                                      <span className={`text-[11px] font-mono font-semibold tabular-nums ${hasConflict ? 'text-[#B91C1C]' : theme.textMuted}`}>
+                                        {course?.code ?? entry.courseId} · {rangeLabel}
+                                        {span > 1 ? ` (${span}h)` : ''}
+                                      </span>
+                                      {hasConflict ? (
+                                        <AlertTriangle className="w-4 h-4 text-[#B91C1C] shrink-0" />
+                                      ) : isLab ? (
+                                        <FlaskConical className={`w-3.5 h-3.5 shrink-0 ${theme.textMuted}`} />
+                                      ) : null}
+                                    </div>
+                                    <div className={`text-[13px] font-semibold leading-snug mt-0.5 ${hasConflict ? 'text-[#7F1D1D]' : theme.textStrong}`}>
+                                      {course?.title ?? entry.courseId}
+                                    </div>
+                                  </div>
+
+                                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                    <span className="inline-flex items-center gap-1 font-mono font-semibold text-slate-700">
+                                      <MapPin className="w-3 h-3 shrink-0 opacity-70" />
+                                      {room?.roomNumber ?? entry.classroomId}
+                                    </span>
+                                    <span className="text-slate-600 truncate">
+                                      {inst?.name ?? entry.instructorId}
+                                    </span>
+                                  </div>
+                                  {hasConflict && (
+                                    <div className="mt-1 text-[10px] font-semibold text-[#B91C1C]">
+                                      Conflict — click to fix
+                                    </div>
+                                  )}
+                                </button>
+                              );
+                            })}
+
+                            {cellEntries.length === 0 && (
+                              <button
+                                type="button"
+                                onClick={() => onAddAtCell(day, slot.id)}
+                                className="group flex-1 flex items-center justify-center rounded-xl text-slate-300 hover:text-[#0B2239] hover:bg-slate-50 border border-dashed border-transparent hover:border-slate-300 transition-colors cursor-pointer"
+                              >
+                                <span className="group-hover:hidden text-[11px]">—</span>
+                                <span className="hidden group-hover:inline-flex items-center gap-1 text-[11px] font-medium">
+                                  <Plus className="w-3.5 h-3.5" /> Add class
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="px-5 py-3 bg-slate-50/70 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+            <span>All times shown in exact 12-hour university format (08:30 AM – 05:25 PM).</span>
             <button
               onClick={onOpenAI}
               className="font-semibold text-[#0B2239] hover:underline underline-offset-2 whitespace-nowrap cursor-pointer"
@@ -651,14 +905,14 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
         </div>
       )}
 
-      {/* VIEW 2: MODERNIZED COURSE MATRIX (matching user's original portal layout) */}
+      {/* VIEW 3: COURSE SUMMARY MATRIX */}
       {viewLayout === 'matrix' && (
         <div className="surface-card rounded-2xl overflow-hidden">
           <div className="overflow-x-auto timetable-scroll">
             <table className="w-full border-collapse min-w-[820px]">
               <thead>
                 <tr className="bg-[#0B2239] text-white text-xs font-semibold">
-                  <th className="px-5 py-3.5 text-left">Course Title</th>
+                  <th className="px-5 py-3.5 text-left">Course Title & Faculty</th>
                   <th className="px-4 py-3.5 text-left whitespace-nowrap">Code</th>
                   <th className="px-4 py-3.5 text-left">Section Code</th>
                   <th className="px-4 py-3.5 text-left">Room / Lab</th>
@@ -751,7 +1005,7 @@ export const TimetableGridView: React.FC<TimetableGridViewProps> = ({
             </table>
           </div>
           <div className="px-5 py-3 bg-slate-50/70 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-            <span>Consecutive class periods are automatically grouped into clean time ranges. Click any range to edit.</span>
+            <span>Consecutive class periods are merged into exact 12-hour time ranges. Click any range to edit.</span>
             <span className="font-mono tabular-nums text-slate-600">{matrixRows.length} room assignments · {metrics.totalSessions} total hours</span>
           </div>
         </div>

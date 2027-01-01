@@ -57,8 +57,8 @@ type NavTab =
   | 'ai'
   | 'tests';
 
-const STORAGE_KEY_DATASET = 'uit_timetable_dataset_v3';
-const STORAGE_KEY_SNAPSHOTS = 'uit_timetable_snapshots_v3';
+const STORAGE_KEY_DATASET = 'uit_timetable_dataset_v4';
+const STORAGE_KEY_SNAPSHOTS = 'uit_timetable_snapshots_v4';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'timetable', label: 'Timetable', icon: CalendarDays },
@@ -742,6 +742,7 @@ export default function App() {
               onDeleteSnapshot={handleDeleteSnapshot}
               onLoadConflictDemo={handleLoadConflictDemo}
               onClearSchedule={handleClearSchedule}
+              onResetOriginal={handleResetToOriginal}
               onOpenAI={() => setActiveTab('ai')}
               noticeBanner={noticeBanner}
               onDismissNotice={() => setNoticeBanner(null)}

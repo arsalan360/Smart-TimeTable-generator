@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Plus, Trash2 } from 'lucide-react';
 import { TimeSlot, TimetableDataset } from '../types/timetable';
-import { findOverlappingSlotPairs, parseTimeToMinutes, sortTimeSlots } from '../core/validator';
+import { findOverlappingSlotPairs, formatRange12, parseTimeToMinutes, sortTimeSlots } from '../core/validator';
 
 const ALL_WEEK_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
@@ -18,8 +18,8 @@ export const TimeSlotsView: React.FC<TimeSlotsViewProps> = ({
   onAddSlot,
   onDeleteSlot,
 }) => {
-  const [startTime, setStartTime] = useState('15:00');
-  const [endTime, setEndTime] = useState('16:00');
+  const [startTime, setStartTime] = useState('17:30');
+  const [endTime, setEndTime] = useState('18:25');
   const [error, setError] = useState('');
 
   const sortedSlots = useMemo(() => sortTimeSlots(dataset.timeSlots), [dataset.timeSlots]);
@@ -34,7 +34,7 @@ export const TimeSlotsView: React.FC<TimeSlotsViewProps> = ({
       setError('End time must be after start time.');
       return;
     }
-    const label = `${startTime}–${endTime}`;
+    const label = formatRange12(startTime, endTime);
     if (dataset.timeSlots.some((s) => s.startTime === startTime && s.endTime === endTime)) {
       setError('That time interval already exists.');
       return;

@@ -14,6 +14,22 @@ export function parseTimeToMinutes(time: string): number {
   return h * 60 + m;
 }
 
+/** Format a 24h HH:MM string into zero-padded 12-hour university format (e.g. 13:30 -> 01:30, 17:25 -> 05:25). */
+export function formatTime12(time: string): string {
+  const parts = time.split(':');
+  if (parts.length !== 2) return time;
+  const h24 = Number(parts[0]);
+  const m = parts[1];
+  if (Number.isNaN(h24)) return time;
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, '0')}:${m}`;
+}
+
+/** Format a start–end pair into exact timetable style (e.g. 02:30 – 05:25). */
+export function formatRange12(startTime: string, endTime: string, separator = ' – '): string {
+  return `${formatTime12(startTime)}${separator}${formatTime12(endTime)}`;
+}
+
 /**
  * Checks whether two time slots overlap (supports discrete AND partial overlaps).
  * Two half-open intervals [startA, endA) and [startB, endB) overlap iff startA < endB && startB < endA.
