@@ -1,0 +1,6 @@
+{
+  "name": "Smart University Timetable Generator",
+  "description": "An editable weekly university timetable generator with constraint validation, conflict detection, CSV/PDF export, unit tests, and a validated Gemini AI scheduling assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
